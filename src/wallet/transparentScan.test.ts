@@ -11,12 +11,14 @@ import type {
   ElectrumHistoryEntry,
 } from '../network/electrum';
 import {
+  addressStatusNeedsHdDiscovery,
   HD_SCAN_TEMPLATES,
   refreshTransparentWalletSnapshot,
   scanSingleKeyWallet,
   scanTransparentHdRecoveryRanges,
   scanTransparentHdWallet,
   TransparentScanAbortedError,
+  TransparentBalanceMismatchError,
   TransparentScanIncompleteError,
   TransparentSnapshotIntegrityError,
   type ElectrumReader,
@@ -87,6 +89,74 @@ describe('transparent wallet scan', () => {
     wasm = await instantiateFixedCoinWasmCrypto(bytes, (target) => target.fill(0x5a));
     deriveAddresses = async (_sessionId, requests) =>
       wasm.invoke('deriveAddresses', { mnemonic: MNEMONIC, requests });
+  });
+
+  it('derives 16 full windows and only subscribes when every address is newly empty', async () => {
+    const reader = createReader();
+    const history = vi.spyOn(reader, 'getAddressHistory');
+    const balance = vi.spyOn(reader, 'getAddressBalance');
+    const utxos = vi.spyOn(reader, 'getAddressUtxos');
+    const derive = vi.fn(deriveAddresses);
+    const confirmAddressEmpty = vi.fn(async (_address: string) => true);
+    const snapshot = await scanTransparentHdWallet({
+      sessionId: 'test-session',
+      sourceKind: 'email-credentials',
+      electrum: reader,
+      deriveAddresses: derive,
+      confirmAddressEmpty,
+    });
+
+    expect(derive.mock.calls.map(([, requests]) => requests.length)).toEqual(Array(16).fill(20));
+    expect(snapshot.addresses).toHaveLength(320);
+    expect(snapshot.usedAddresses).toHaveLength(0);
+    expect(confirmAddressEmpty).toHaveBeenCalledTimes(320);
+    expect(new Set(confirmAddressEmpty.mock.calls.map(([address]) => address)).size).toBe(320);
+    expect(history).not.toHaveBeenCalled();
+    expect(balance).not.toHaveBeenCalled();
+    expect(utxos).not.toHaveBeenCalled();
+  });
+
+  it('rejects a missing subscription decision instead of publishing a zero balance', async () => {
+    await expect(scanTransparentHdRecoveryRanges({
+      sessionId: 'test-session',
+      sourceKind: 'bip39-hd',
+      electrum: createReader(),
+      deriveAddresses,
+      ranges: [{ account: 1, accountKey: 'taproot', branch: 'internal', fromIndex: 40, toIndex: 40 }],
+      confirmAddressEmpty: vi.fn<() => Promise<boolean>>(),
+    })).rejects.toBeInstanceOf(TransparentSnapshotIntegrityError);
+  });
+
+  it('reads a shared legacy and Taproot funding transaction once per scan', async () => {
+    const [legacy, taproot] = await deriveAddresses('test-session', [
+      { path: "m/44'/0'/0'/0/0", scriptType: 'p2pkh' },
+      { path: "m/86'/0'/0'/0/0", scriptType: 'p2tr' },
+    ]);
+    const txid = 'ad'.repeat(32);
+    const reader = createReader(new Map([
+      [legacy!.address, { txid, valueSats: 20_000, confirmations: 2 }],
+      [taproot!.address, { txid, valueSats: 30_000, confirmations: 2 }],
+    ]));
+    const getTransactionHex = vi.fn((id: string) => reader.getTransactionHex!(id));
+    const electrum = {
+      ...reader,
+      getTransactionHex,
+      async getAddressUtxos(address: string) {
+        const outputs = await reader.getAddressUtxos(address);
+        return outputs.map((output) => ({ ...output, vout: address === taproot!.address ? 1 : 0 }));
+      },
+    };
+    const scan = () => scanTransparentHdWallet({
+      sessionId: 'test-session',
+      sourceKind: 'bip39-hd',
+      electrum,
+      deriveAddresses,
+      gapLimit: 1,
+    });
+    expect((await scan()).confirmedSats).toBe(50_000);
+    expect(getTransactionHex.mock.calls).toEqual([[txid]]);
+    expect((await scan()).confirmedSats).toBe(50_000);
+    expect(getTransactionHex.mock.calls).toEqual([[txid], [txid]]);
   });
 
   it('proves a gap on all 16 account/family/branch sequences', async () => {
@@ -248,6 +318,108 @@ describe('transparent wallet scan', () => {
     });
     expect(snapshot.history.map(({ txid }) => txid)).toContain('ab'.repeat(32));
     expect(snapshot.balanceSats).toBe(0);
+  });
+
+  it('extends only the notified HD branch and reconciles spent addresses even after a null reply', async () => {
+    const reader = createReader();
+    const options = {
+      sessionId: 'test-session',
+      sourceKind: 'bip39-hd',
+      electrum: reader,
+      deriveAddresses,
+      gapLimit: 2,
+    } as const;
+    const first = await scanTransparentHdWallet({ ...options, confirmAddressEmpty: async () => true });
+    const sequence = { account: 1, accountKey: 'taproot', branch: 'internal' } as const;
+    const recovered = await scanTransparentHdRecoveryRanges({
+      ...options,
+      ranges: [{ ...sequence, fromIndex: 40, toIndex: 40 }],
+      baseSnapshot: first,
+      confirmAddressEmpty: async () => true,
+    });
+    const gap = recovered.addresses.find((address) =>
+      address.ownerKind === 'hd' && address.path === "m/86'/0'/1'/1/1",
+    )!;
+    const deep = recovered.addresses.find((address) =>
+      address.ownerKind === 'hd' && address.path === "m/86'/0'/1'/1/40",
+    )!;
+    expect(addressStatusNeedsHdDiscovery(recovered, gap)).toBe(true);
+    expect(addressStatusNeedsHdDiscovery(recovered, deep)).toBe(false);
+
+    const electrum = createReader(new Map([
+      [gap.address, { txid: 'ae'.repeat(32), valueSats: 0, historyOnly: true }],
+      [deep.address, { txid: 'bf'.repeat(32), valueSats: 12_345 }],
+    ]));
+    const history = vi.spyOn(electrum, 'getAddressHistory');
+    const derive = vi.fn(deriveAddresses);
+    const refreshAddresses = new Set([gap.address, deep.address]);
+    const refreshed = await scanTransparentHdWallet({
+      ...options,
+      electrum,
+      deriveAddresses: derive,
+      previousSnapshot: recovered,
+      refreshAddresses,
+      reuseUnchanged: true,
+      confirmAddressEmpty: async (address) => !refreshAddresses.has(address),
+    });
+    expect(derive.mock.calls.map(([, requests]) => requests.map(({ path }) => path)))
+      .toEqual([["m/86'/0'/1'/1/2", "m/86'/0'/1'/1/3"]]);
+    expect(history.mock.calls).toEqual([[gap.address], [deep.address]]);
+    expect(refreshed.coverage).toContainEqual(expect.objectContaining({
+      ...sequence, mode: 'gap', lastUsedIndex: 1, highestScannedIndex: 3, trailingUnused: 2,
+    }));
+    expect(refreshed.balanceSats).toBe(12_345);
+    expect(refreshed.usedAddresses).toHaveLength(2);
+    history.mockClear();
+    const reconnected = await scanTransparentHdWallet({
+      ...options,
+      electrum,
+      previousSnapshot: refreshed,
+      confirmAddressEmpty: async () => true,
+    });
+    expect(history.mock.calls).toEqual([[gap.address], [deep.address]]);
+    expect(reconnected.balanceSats).toBe(12_345);
+    expect(reconnected.usedAddresses).toHaveLength(2);
+  });
+
+  it('keeps an adjacent manual range independent of a first payment on another branch', async () => {
+    const options = {
+      sessionId: 'test-session',
+      sourceKind: 'bip39-hd',
+      electrum: { ...createReader(), groupedSubscriptions: true },
+      deriveAddresses,
+      gapLimit: 2,
+    } as const;
+    const baseSnapshot = await scanTransparentHdWallet(options);
+    const manual = { account: 1, accountKey: 'taproot', branch: 'internal' } as const;
+    const derive = vi.fn(deriveAddresses);
+    const previousSnapshot = await scanTransparentHdRecoveryRanges({
+      ...options,
+      baseSnapshot,
+      ranges: [{ ...manual, fromIndex: 2, toIndex: 81 }],
+      deriveAddresses: derive,
+      confirmAddressEmpty: async () => true,
+    });
+    expect(derive.mock.calls.map(([, requests]) => requests.length)).toEqual([40, 40]);
+    const gapAddress = baseSnapshot.addresses[0]!.address;
+    derive.mockClear();
+    const changed = await scanTransparentHdWallet({
+      ...options,
+      electrum: createReader(new Map([[gapAddress, { txid: '22'.repeat(32), valueSats: 123 }]])),
+      previousSnapshot,
+      reuseUnchanged: true,
+      refreshAddresses: new Set([gapAddress]),
+      deriveAddresses: derive,
+    });
+    expect(derive).toHaveBeenCalledTimes(1);
+    expect(changed.coverage).toContainEqual(expect.objectContaining({
+      ...manual, mode: 'gap', highestScannedIndex: 1,
+    }));
+    expect(changed.coverage).toContainEqual(expect.objectContaining({
+      ...manual, mode: 'explicit-range', fromIndex: 2, toIndex: 81,
+    }));
+    expect(changed.balanceSats).toBe(123);
+    expect(changed.addresses).toHaveLength(113);
   });
 
   it('retries failed reads and rejects instead of reporting an incomplete zero', async () => {
@@ -571,6 +743,30 @@ describe('transparent wallet scan', () => {
     expect(new Set(identities).size).toBe(identities.length);
   });
 
+  it('rereads an address when a reorg changes the balance between Electrum replies', async () => {
+    const template = HD_SCAN_TEMPLATES[0]!;
+    const [target] = await deriveAddresses('test-session', [{
+      path: deriveHdPath(template, 'external', 0), scriptType: template.scriptType,
+    }]);
+    const address = target!.address;
+    const reader = createReader(new Map([[address, { txid: '34'.repeat(32), valueSats: 1_000 }]]));
+    const readBalance = vi.spyOn(reader, 'getAddressBalance').mockResolvedValueOnce({
+      confirmedSats: 2_000, unconfirmedSats: 0, totalSats: 2_000,
+    });
+    const confirmAddressEmpty = vi.fn(async (candidate: string) => candidate !== address);
+    const snapshot = await scanTransparentHdWallet({
+      sessionId: 'test-session',
+      sourceKind: 'bip39-hd',
+      electrum: reader,
+      deriveAddresses,
+      gapLimit: 1,
+      confirmAddressEmpty,
+    });
+    expect(readBalance.mock.calls).toEqual([[address], [address]]);
+    expect(confirmAddressEmpty.mock.calls.filter(([candidate]) => candidate === address)).toHaveLength(1);
+    expect(snapshot.balanceSats).toBe(1_000);
+  });
+
   it('fails closed on an Electrum balance/listunspent contradiction', async () => {
     const template = HD_SCAN_TEMPLATES[0]!;
     const [target] = await deriveAddresses('test-session', [
@@ -583,15 +779,20 @@ describe('transparent wallet scan', () => {
     );
     reader.getAddressUtxos = async () => [];
 
-    await expect(
-      scanTransparentHdWallet({
+    vi.useFakeTimers();
+    try {
+      const rejected = expect(scanTransparentHdWallet({
         sessionId: 'test-session',
         sourceKind: 'bip39-hd',
         electrum: reader,
         deriveAddresses,
         gapLimit: 1,
-      }),
-    ).rejects.toBeInstanceOf(TransparentSnapshotIntegrityError);
+      })).rejects.toBeInstanceOf(TransparentBalanceMismatchError);
+      await vi.runAllTimersAsync();
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('honors cancellation before deriving or contacting the network', async () => {

@@ -2,6 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import * as btc from '@scure/btc-signer';
 import { bech32, bech32m } from 'bech32';
 import { UtxoMetadataCache } from './utxoMetadata';
+import { createConcurrencyLimiter } from '../services/concurrency';
 
 import {
   FIX_ELECTRUM_SERVERS,
@@ -15,6 +16,19 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const ELECTRUM_REQUEST_MAX_ATTEMPTS = 3;
 const ELECTRUM_REQUEST_RETRY_DELAY_MS = 100;
 const ELECTRUM_RECONNECT_MAX_DELAY_MS = 10_000;
+const FIX_GENESIS_HASH = '000008e19a0f9124269e897bdcff8ef981fa2d563431df80ca27bc4a1373efd6';
+const SUBSCRIBE = 'blockchain.scripthash.subscribe';
+const SUBSCRIBE_MANY = 'blockchain.fixedcoin.scripthash.subscribe_many';
+const SUBSCRIPTION_BATCH_SIZE = 20;
+const SUBSCRIPTION_BATCH_CONCURRENCY = 2;
+const SHARED_READS = new Set([
+  'blockchain.scripthash.get_history',
+  'blockchain.scripthash.get_balance',
+  'blockchain.scripthash.listunspent',
+  'blockchain.transaction.get',
+  'blockchain.block.header',
+  'blockchain.estimatefee',
+]);
 export const DEFAULT_ELECTRUM_MAX_CONCURRENT_REQUESTS = 6;
 export const ELECTRUM_MAX_MESSAGE_CHARACTERS = 8 * 1024 * 1024;
 export const ELECTRUM_MAX_TRANSACTION_HEX_CHARACTERS = 200_000;
@@ -135,6 +149,10 @@ type JsonRpcResponse = {
 };
 
 type ScripthashStatusListener = (status: string | null) => void;
+type SubscriptionBatch = {
+  hashes: string[];
+  response: Promise<(string | null)[]>;
+};
 type BlockHeightListener = (height: number, previousHeight: number) => void;
 export type ElectrumConnectionState = Readonly<{
   connected: boolean;
@@ -156,7 +174,7 @@ const isTransactionHex = (value: unknown): value is string =>
   value.length <= ELECTRUM_MAX_TRANSACTION_HEX_CHARACTERS &&
   value.length % 2 === 0 &&
   /^[0-9a-f]+$/iu.test(value);
-const isSubscriptionStatus = (value: unknown): value is string | null =>
+export const isSubscriptionStatus = (value: unknown): value is string | null =>
   value === null || isTxid(value);
 
 const validateHeader = (
@@ -539,7 +557,15 @@ export class FixedCoinElectrumClient {
   private currentServerIndex = 0;
   private requestId = 1;
   private socket: WebSocket | null = null;
+  // An explicit disconnect cancels the entire session, including an opening socket.
+  private sessionLifetime = new AbortController();
+  private socketLifetime = new AbortController();
   private connectPromise: Promise<void> | null = null;
+  private readonly pendingReads = new Map<string, Promise<unknown>>();
+  private readonly pendingSubscriptions = new Map<string, Promise<string | null>>();
+  private subscriptionLimiter = createConcurrencyLimiter(SUBSCRIPTION_BATCH_CONCURRENCY);
+  private subscriptionBatch?: SubscriptionBatch;
+  private manySupported = false;
   private pending = new Map<number, PendingRequest>();
   private requestQueue: QueuedRequest[] = [];
   private activeRequests = 0;
@@ -615,6 +641,10 @@ export class FixedCoinElectrumClient {
     return `${server.protocol}://${server.host}:${server.port}`;
   }
 
+  get groupedSubscriptions() {
+    return this.manySupported;
+  }
+
   async connect() {
     this.reconnectEnabled = true;
     if (this.reconnectTimer) {
@@ -627,40 +657,55 @@ export class FixedCoinElectrumClient {
     }
     if (this.connected) return;
 
-    const pendingConnect = this.connectToAvailableServer();
+    const pendingConnect = this.connectToAvailableServer(this.sessionLifetime.signal);
     this.connectPromise = pendingConnect;
 
     try {
       await pendingConnect;
     } finally {
-      if (this.connectPromise === pendingConnect) this.connectPromise = null;
+      if (this.connectPromise === pendingConnect) {
+        this.connectPromise = null;
+        // A manual refresh can supersede an automatic reconnect timer.
+        if (!this.connected && this.hasConnectedBefore) this.scheduleReconnect();
+      }
     }
   }
 
-  private async connectToAvailableServer() {
+  private async connectToAvailableServer(signal: AbortSignal) {
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt < this.servers.length; attempt += 1) {
       const attemptedServerUrl = this.currentServerUrl;
       try {
-        await this.openSocket(attemptedServerUrl);
+        await this.openSocket(attemptedServerUrl, signal);
+        signal.throwIfAborted();
+        const socketSignal = this.socketLifetime.signal;
         const serverVersion = await this.requestRaw<unknown>('server.version', [
           'FixedCoin-Web-Wallet',
           ELECTRUM_PROTOCOL_VERSION,
         ]);
+        socketSignal.throwIfAborted();
         if (
           !Array.isArray(serverVersion) ||
           typeof serverVersion[0] !== 'string' ||
-          typeof serverVersion[1] !== 'string'
+          serverVersion[1] !== ELECTRUM_PROTOCOL_VERSION
         ) {
           throw new Error('ElectrumX returned an invalid server.version response.');
         }
+        const features = await this.requestRaw('server.features');
+        socketSignal.throwIfAborted();
+        if (!isRecord(features) || features.genesis_hash !== FIX_GENESIS_HASH) {
+          throw new ElectrumInvalidResponseError('server.features', 'unexpected genesis hash');
+        }
+        this.manySupported = features.fixedcoin_scripthash_subscribe_many === SUBSCRIPTION_BATCH_SIZE;
         const header = validateHeader(
           await this.requestRaw<unknown>('blockchain.headers.subscribe', []),
         );
+        socketSignal.throwIfAborted();
         this.blockHeight = header.height;
         this.blockHeaderFingerprint = header.hex ?? '';
-        await this.restoreScripthashSubscriptions();
+        await this.restoreScripthashSubscriptions(socketSignal);
+        socketSignal.throwIfAborted();
         const reconnected = this.hasConnectedBefore;
         this.hasConnectedBefore = true;
         this.reconnectAttempt = 0;
@@ -671,6 +716,7 @@ export class FixedCoinElectrumClient {
         });
         return;
       } catch (caught) {
+        signal.throwIfAborted();
         const failure =
           caught instanceof Error ? caught : new Error('ElectrumX connection failed.');
         lastError = new Error(
@@ -685,6 +731,10 @@ export class FixedCoinElectrumClient {
   }
 
   disconnect(reason: Error = new Error('ElectrumX connection closed.')) {
+    this.sessionLifetime.abort(reason);
+    this.sessionLifetime = new AbortController();
+    this.connectPromise = null;
+    this.scripthashListeners.clear();
     this.utxoMetadata.clear();
     this.reconnectEnabled = false;
     if (this.reconnectTimer) {
@@ -739,9 +789,11 @@ export class FixedCoinElectrumClient {
       this.reconnectDelayMs * 2 ** Math.min(this.reconnectAttempt, 5),
     );
     this.reconnectAttempt += 1;
+    const { signal } = this.sessionLifetime;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       void this.connect().catch((caught) => {
+        if (signal.aborted) return;
         const error = caught instanceof Error ? caught : new Error(String(caught));
         this.emitConnectionState({
           connected: false,
@@ -766,21 +818,18 @@ export class FixedCoinElectrumClient {
     };
   }
 
-  private async restoreScripthashSubscriptions() {
+  private async restoreScripthashSubscriptions(signal: AbortSignal) {
     const scripthashes = [...this.scripthashListeners.keys()];
-    for (let offset = 0; offset < scripthashes.length; offset += this.maxConcurrentRequests) {
-      const batch = scripthashes.slice(offset, offset + this.maxConcurrentRequests);
+    const windowSize = this.groupedSubscriptions
+      ? SUBSCRIPTION_BATCH_SIZE * SUBSCRIPTION_BATCH_CONCURRENCY
+      : this.maxConcurrentRequests;
+    for (let offset = 0; offset < scripthashes.length; offset += windowSize) {
+      signal.throwIfAborted();
+      const batch = scripthashes.slice(offset, offset + windowSize);
       await Promise.all(
         batch.map(async (scripthash) => {
-          const status = await this.requestRaw<unknown>('blockchain.scripthash.subscribe', [
-            scripthash,
-          ]);
-          if (!isSubscriptionStatus(status)) {
-            throw new ElectrumInvalidResponseError(
-              'blockchain.scripthash.subscribe',
-              'status must be a string or null',
-            );
-          }
+          const status = await this.subscriptionStatus(scripthash, true);
+          signal.throwIfAborted();
           this.scripthashListeners
             .get(scripthash)
             ?.forEach((listener) => listener(status));
@@ -790,6 +839,14 @@ export class FixedCoinElectrumClient {
   }
 
   private rejectOutstandingRequests(reason: Error) {
+    // Queued batches and retries must never wait for, or run on, the next socket.
+    this.socketLifetime.abort(reason);
+    this.socketLifetime = new AbortController();
+    this.pendingSubscriptions.clear();
+    this.pendingReads.clear();
+    this.subscriptionLimiter = createConcurrencyLimiter(SUBSCRIPTION_BATCH_CONCURRENCY);
+    this.subscriptionBatch = undefined;
+    this.manySupported = false;
     for (const request of this.pending.values()) {
       clearTimeout(request.timer);
       request.reject(reason);
@@ -802,15 +859,40 @@ export class FixedCoinElectrumClient {
   }
 
   async request<T>(method: string, params: unknown[] = []) {
+    const session = this.sessionLifetime.signal;
+    if (!this.connected || this.connectPromise) await this.connect();
+    session.throwIfAborted();
+    if (!SHARED_READS.has(method)) return this.requestWithRetries<T>(method, params);
+
+    // Share only concurrent reads. A later refresh must consult the server again.
+    const key = JSON.stringify([method, params]);
+    const pending = this.pendingReads.get(key);
+    if (pending) return pending as Promise<T>;
+    const read = this.requestWithRetries<T>(method, params);
+    this.pendingReads.set(key, read);
+    try {
+      return await read;
+    } finally {
+      if (this.pendingReads.get(key) === read) this.pendingReads.delete(key);
+    }
+  }
+
+  private async requestWithRetries<T>(method: string, params: unknown[]) {
+    const { signal } = this.socketLifetime;
     let lastError: unknown;
-
     for (let attempt = 1; attempt <= ELECTRUM_REQUEST_MAX_ATTEMPTS; attempt += 1) {
-      if (!this.connected || this.connectPromise) await this.connect();
-
+      signal.throwIfAborted();
       try {
-        return await this.requestRaw<T>(method, params);
+        const result = await this.requestRaw<T>(method, params);
+        signal.throwIfAborted();
+        return result;
       } catch (caught) {
+        signal.throwIfAborted();
         lastError = caught;
+        if (caught instanceof ElectrumInvalidResponseError) throw caught;
+        if (method === SUBSCRIBE_MANY && caught instanceof ElectrumRpcError && caught.code === -32601) {
+          throw caught;
+        }
         if (
           method === 'blockchain.transaction.get' &&
           isElectrumTransactionNotFoundError(caught)
@@ -819,8 +901,16 @@ export class FixedCoinElectrumClient {
         }
         if (!this.connected || caught instanceof ElectrumSessionUnhealthyError) throw caught;
         if (attempt < ELECTRUM_REQUEST_MAX_ATTEMPTS) {
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, ELECTRUM_REQUEST_RETRY_DELAY_MS * attempt);
+          await new Promise<void>((resolve, reject) => {
+            const cancel = () => {
+              clearTimeout(timer);
+              reject(signal.reason);
+            };
+            const timer = setTimeout(() => {
+              signal.removeEventListener('abort', cancel);
+              resolve();
+            }, ELECTRUM_REQUEST_RETRY_DELAY_MS * attempt);
+            signal.addEventListener('abort', cancel, { once: true });
           });
         }
       }
@@ -918,11 +1008,71 @@ export class FixedCoinElectrumClient {
     return BigInt(satoshisPerVbyte);
   }
 
+  private async subscribeOne(scripthash: string, restoring: boolean) {
+    // The reconnect handshake itself waits for restoration, so bypass connect() there.
+    const status = restoring
+      ? await this.requestRaw(SUBSCRIBE, [scripthash])
+      : await this.request(SUBSCRIBE, [scripthash]);
+    if (!isSubscriptionStatus(status)) {
+      throw new ElectrumInvalidResponseError(SUBSCRIBE, 'invalid subscription status');
+    }
+    return status;
+  }
+
+  private async subscribeMany(hashes: string[], restoring: boolean) {
+    if (this.groupedSubscriptions && hashes.length > 1) {
+      const { signal } = this.socketLifetime;
+      try {
+        const rows = restoring
+          ? await this.requestRaw(SUBSCRIBE_MANY, [hashes])
+          : await this.request(SUBSCRIBE_MANY, [hashes]);
+        if (!Array.isArray(rows) || rows.length !== hashes.length) {
+          throw new ElectrumInvalidResponseError(SUBSCRIBE_MANY, 'unexpected status count');
+        }
+        return rows.map((row: unknown, index) => {
+          if (!isRecord(row) || row.scripthash !== hashes[index] || !isSubscriptionStatus(row.status)) {
+            throw new ElectrumInvalidResponseError(SUBSCRIBE_MANY, 'invalid or misplaced subscription status');
+          }
+          return row.status;
+        });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof ElectrumRpcError && error.code === -32601)) throw error;
+        this.manySupported = false;
+      }
+    }
+    return Promise.all(hashes.map(hash => this.subscribeOne(hash, restoring)));
+  }
+
+  private async subscriptionStatus(hash: string, restoring = false) {
+    if (!this.groupedSubscriptions) return this.subscribeOne(hash, restoring);
+    // Collect the current derivation burst before the limiter's next microtask.
+    if (!this.subscriptionBatch || this.subscriptionBatch.hashes.length === SUBSCRIPTION_BATCH_SIZE) {
+      const { signal } = this.socketLifetime;
+      const hashes: string[] = [];
+      const response = this.subscriptionLimiter.run(async () => {
+        signal.throwIfAborted();
+        if (this.subscriptionBatch?.hashes === hashes) this.subscriptionBatch = undefined;
+        return this.subscribeMany(hashes, restoring);
+      });
+      this.subscriptionBatch = { hashes, response };
+    }
+    const { hashes, response } = this.subscriptionBatch;
+    const index = hashes.push(hash) - 1;
+    return (await response)[index]!;
+  }
+
   async subscribeAddressStatus(
     address: string,
     listener: (status: string | null, address: string) => void,
   ) {
     const scripthash = addressToElectrumScripthash(address);
+    if (!this.connected || this.connectPromise) {
+      const { signal } = this.sessionLifetime;
+      await this.connect();
+      signal.throwIfAborted();
+    }
+    const { signal } = this.socketLifetime;
     const wrappedListener: ScripthashStatusListener = (status) => listener(status, address);
     const listeners =
       this.scripthashListeners.get(scripthash) ?? new Set<ScripthashStatusListener>();
@@ -935,20 +1085,17 @@ export class FixedCoinElectrumClient {
       if (current && current.size === 0) this.scripthashListeners.delete(scripthash);
     };
 
+    const pending = this.pendingSubscriptions.get(scripthash) ?? this.subscriptionStatus(scripthash);
+    this.pendingSubscriptions.set(scripthash, pending);
     try {
-      const status = await this.request<unknown>('blockchain.scripthash.subscribe', [
-        scripthash,
-      ]);
-      if (!isSubscriptionStatus(status)) {
-        throw new ElectrumInvalidResponseError(
-          'blockchain.scripthash.subscribe',
-          'status must be a string or null',
-        );
-      }
+      const status = await pending;
+      signal.throwIfAborted();
       return { status, unsubscribe };
     } catch (error) {
       unsubscribe();
       throw error;
+    } finally {
+      if (this.pendingSubscriptions.get(scripthash) === pending) this.pendingSubscriptions.delete(scripthash);
     }
   }
 
@@ -1009,26 +1156,35 @@ export class FixedCoinElectrumClient {
     };
   }
 
-  private openSocket(url: string) {
+  private openSocket(url: string, signal: AbortSignal) {
     return new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(url);
       let opened = false;
       let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
+      const settle = () => {
         settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+      };
+      const cancel = () => {
+        settle();
+        socket.close();
+        reject(signal.reason);
+      };
+      const timer = setTimeout(() => {
+        settle();
         socket.close();
         reject(new Error(`Timeout ElectrumX: ${url}`));
       }, this.timeoutMs);
+      signal.addEventListener('abort', cancel, { once: true });
 
       socket.onopen = () => {
         if (settled) {
           socket.close();
           return;
         }
-        settled = true;
+        settle();
         opened = true;
-        clearTimeout(timer);
         this.socket = socket;
         this.connected = true;
         resolve();
@@ -1036,21 +1192,20 @@ export class FixedCoinElectrumClient {
 
       socket.onerror = () => {
         if (settled) return;
-        settled = true;
-        clearTimeout(timer);
+        settle();
         reject(new Error(`ElectrumX WebSocket error: ${url}`));
       };
 
       socket.onclose = () => {
         if (!opened && !settled) {
-          settled = true;
-          clearTimeout(timer);
+          settle();
           reject(new Error(`ElectrumX WebSocket closed during connection: ${url}`));
           return;
         }
         if (this.socket === socket) {
           this.socket = null;
           this.connected = false;
+          this.utxoMetadata.invalidateBlocks();
           const error = new ElectrumSessionUnhealthyError(
             new Error('ElectrumX connection closed unexpectedly.'),
           );
@@ -1069,6 +1224,7 @@ export class FixedCoinElectrumClient {
       };
 
       socket.onmessage = (event) => {
+        if (this.socket !== socket) return;
         try {
           if (typeof event.data !== 'string') {
             throw new ElectrumInvalidResponseError(
@@ -1078,7 +1234,7 @@ export class FixedCoinElectrumClient {
           }
           this.handleMessage(event.data);
         } catch (caught) {
-          this.disconnect(new ElectrumSessionUnhealthyError(caught));
+          this.markSessionUnhealthy(new ElectrumSessionUnhealthyError(caught));
         }
       };
     });
@@ -1196,6 +1352,9 @@ export class FixedCoinElectrumClient {
       throw new ElectrumInvalidResponseError('websocket', 'message must be a JSON object');
     }
     const message = parsed as JsonRpcResponse;
+    if (parsed.jsonrpc !== undefined && parsed.jsonrpc !== '2.0') {
+      throw new ElectrumInvalidResponseError('websocket', 'unexpected JSON-RPC version');
+    }
     if (message.id !== undefined && !isSafeInteger(message.id)) {
       throw new ElectrumInvalidResponseError(
         'websocket',
@@ -1204,13 +1363,16 @@ export class FixedCoinElectrumClient {
     }
     if (
       message.method !== undefined &&
-      (typeof message.method !== 'string' ||
+      (message.id !== undefined ||
+        'result' in parsed ||
+        'error' in parsed ||
+        typeof message.method !== 'string' ||
         message.method.length === 0 ||
         message.method.length > 128)
     ) {
       throw new ElectrumInvalidResponseError(
         'websocket',
-        'JSON-RPC method must be a bounded non-empty string',
+        'invalid JSON-RPC notification',
       );
     }
 
@@ -1245,16 +1407,16 @@ export class FixedCoinElectrumClient {
       return;
     }
 
-    if (message.method === 'blockchain.scripthash.subscribe') {
+    if (message.method === SUBSCRIBE) {
       const [scripthash, status] = Array.isArray(message.params) ? message.params : [];
 
-      if (!isTxid(scripthash) || !isSubscriptionStatus(status)) {
+      if (message.params?.length !== 2 || !isTxid(scripthash) || !isSubscriptionStatus(status)) {
         throw new ElectrumInvalidResponseError(
-          'blockchain.scripthash.subscribe',
+          SUBSCRIBE,
           'notification must contain a 64-character scripthash and status',
         );
       }
-      const listeners = this.scripthashListeners.get(scripthash);
+      const listeners = this.scripthashListeners.get(scripthash.toLowerCase());
       listeners?.forEach((listener) => listener(status));
       return;
     }
@@ -1265,6 +1427,11 @@ export class FixedCoinElectrumClient {
 
     clearTimeout(request.timer);
     this.pending.delete(message.id);
+
+    if (('result' in parsed) === ('error' in parsed) || 'params' in parsed) {
+      request.reject(new ElectrumInvalidResponseError('websocket', 'ambiguous or missing JSON-RPC result'));
+      return;
+    }
 
     if (message.error !== undefined) {
       if (

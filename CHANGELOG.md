@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0
+
+- Subscribe before reading each address to speed up empty wallet discovery. Support groups of 20 when the FixedCoin Electrum server advertises the extension.
+- Refresh affected addresses and HD branches together, including first payments to manually recovered addresses, confirmations, replacements and immature rewards.
+- Check the FixedCoin genesis on every connection and reconcile payments missed while disconnected.
+- Update Vite, ws, semver and Terser to address dependency security advisories.
+
 ## 1.2.5
 
 - Keep the desktop navigation rail compact by removing its unnecessary viewport-height constraint.

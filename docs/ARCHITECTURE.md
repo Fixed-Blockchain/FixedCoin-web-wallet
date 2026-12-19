@@ -18,9 +18,46 @@ HD wallets cover accounts 0 and 1, external and internal branches, and BIP44, BI
 
 ## Synchronization
 
-The initial HD synchronization proves address discovery with a gap limit of 20 unused addresses. An address with transaction history is considered used even when its balance is zero. The first balance is published only after all required sequences have completed successfully.
+### Transparent address discovery
 
-During an unlocked session, Electrum address subscriptions update known addresses. A newly used address extends HD discovery only when necessary. New block notifications refresh pending transactions and immature coinbase outputs without repeating a complete HD scan.
+The client negotiates Electrum 1.4 and checks the FixedCoin genesis hash in `server.features` before subscribing to headers or disclosing any scripthash. It negotiates [grouped subscriptions](ELECTRUMX-SUBSCRIBE-MANY.md) independently on each connection. A standard server receives one subscription per address.
+
+The scanner subscribes before reading history or balance. A valid, explicit `null` in the initial response for a previously unused address skips `get_history`, `get_balance` and `listunspent` only when no notification has intervened. A notification arriving before the reply forces a read. A later `null` notification triggers renewal of the watch. Missing or invalid responses and transport failures fail the scan. The first balance is published only after all required sequences complete successfully.
+
+HD discovery covers all 16 combinations of BIP44, BIP49, BIP84 and BIP86, accounts 0 and 1, and external and internal branches. Each branch covers issued addresses and requires 20 consecutive unused addresses after the last use in the automatic window. An address with history and a zero balance counts as used. Sparse manual recovery ranges remain watched independently. A first payment at a recovered index beyond the gap updates that address directly. Single-key scans apply the same subscription and validation rules to the existing address families.
+
+Previously used addresses still require reconciliation. The scanner shares transaction reads within a scan and checks balances against UTXOs. A mismatch allows three retries after 250, 1,000 and 5,000 ms. Persistent inconsistency prevents publication of a fresh snapshot.
+
+### Keeping a session current
+
+- The transport shares concurrent subscriptions by scripthash and concurrent reads by method and parameters. Broadcasts are never deduplicated as reads. Watches and pending work live only in memory and are discarded on session close.
+- The controller collects idle notifications for 25 ms. During a scan or broadcast, the dirty queue merges affected addresses for one follow-up operation. It retains explicit targets even if gap discovery is also requested.
+- A normal block advances the displayed height and targets pending transactions and immature rewards. Confirmation and replacement tracking continue without a full HD scan. A newly used address triggers discovery only on branches that need it.
+- A disconnect invalidates in-flight work and marks the last snapshot stale. Reconnection renegotiates capabilities, restores subscriptions and checks previously discovered addresses, including manual ranges, before returning to fresh state. A lower tip or a changed header at the same height triggers reconciliation.
+
+### Empty HD wallet benchmark
+
+The [local benchmark](../scripts/benchmark-sync.mjs) exercises the real controller, transport, scanner and WASM derivation with a synthetic empty wallet and an in-process WebSocket simulator. It checks 320 distinct watches, 16 complete branches, the exact method counts and the grouped concurrency limit. No address is sent over the network.
+
+| Mode | Address RPCs | Sent (B) | Received (B) | Total (B) | Peak in flight | Median time (ms) | Median retained JS heap delta (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before (`fd0b0df`) | 960 | 142,296 | 46,296 | 188,592 | 6 | 2,335 | +409,792 |
+| Individual subscriptions | 320 | 46,938 | 12,698 | 59,636 | 6 | 1,071 | +446,928 |
+| Groups of 20 | 16 | 22,970 | 31,290 | 54,260 | 2 | 402 | +429,632 |
+
+These are local measurements with Node 24.14.0, a 5 ms reply timer, one warm-up and five runs per mode. Time includes address derivation after connection through the first fresh snapshot. Bytes count UTF-8 JSON requests and replies excluding negotiation, header subscription, WebSocket framing and TLS. Heap deltas compare forced collections before and after each sync. They exclude native and WASM memory and do not measure peak usage. Session watches cost some retained heap. Timing and heap usage vary by host. Grouped results require the proposed server extension.
+
+To reproduce from the repository root with dependencies installed, prepare a clean baseline directory under the ignored `work` folder and run each mode in a separate process.
+
+```sh
+npm run crypto:build
+mkdir -p work/sync-benchmark/before
+git archive -o work/sync-benchmark/before.tar fd0b0df -- src package.json tsconfig.json
+tar -xf work/sync-benchmark/before.tar -C work/sync-benchmark/before
+node --experimental-transform-types --expose-gc scripts/benchmark-sync.mjs baseline
+node --experimental-transform-types --expose-gc scripts/benchmark-sync.mjs standard
+node --experimental-transform-types --expose-gc scripts/benchmark-sync.mjs grouped
+```
 
 ### UTXO details
 

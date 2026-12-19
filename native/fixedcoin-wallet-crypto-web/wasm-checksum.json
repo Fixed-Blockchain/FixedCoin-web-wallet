@@ -1,5 +1,5 @@
 {
   "schemaVersion": 1,
   "target": "wasm32-unknown-unknown/release/fixedcoin_wallet_crypto_web.wasm",
-  "sha256": "d0d655635bbc0f9b516cdf73939534b74781432dd50694f8154f7456977bd109"
+  "sha256": "41ac3eefda11cfac58b89b63db175b5df55c5e335235afd4ddd92141bb0cb481"
 }

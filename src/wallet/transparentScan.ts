@@ -28,9 +28,10 @@ import {
   isTransparentUtxoSpendable,
 } from './coinbaseMaturity';
 
-const SCAN_BATCH_SIZE = 5;
 const ELECTRUM_READ_MAX_ATTEMPTS = 3;
 const ELECTRUM_READ_RETRY_DELAY_MS = 100;
+// A confirmed tip can arrive before ElectrumX has reconciled its mempool.
+const BALANCE_RETRY_DELAYS_MS = [250, 1_000, 5_000] as const;
 const SCAN_NETWORK_CONCURRENCY = 6;
 const SCAN_COLLECTION_CONCURRENCY = 6;
 const MAX_GAP_LIMIT = 100;
@@ -144,7 +145,26 @@ export type TransparentWalletSnapshot = {
   scannedAt: string;
 };
 
+export const addressStatusNeedsHdDiscovery = (
+  snapshot: TransparentWalletSnapshot,
+  known: ScannedAddress,
+): boolean => {
+  if (known.ownerKind !== 'hd') return false;
+  // A sparse manual recovery does not advance the automatic discovery window.
+  // A projected change output can already be marked used before gap discovery.
+  return snapshot.coverage.some(
+    (range) =>
+      range.mode === 'gap' &&
+      range.account === known.account &&
+      range.accountKey === known.accountKey &&
+      range.branch === known.branch &&
+      (!known.used || known.index > range.lastUsedIndex) &&
+      known.index <= range.highestScannedIndex,
+  );
+};
+
 export type ElectrumReader = {
+  readonly groupedSubscriptions?: boolean;
   getAddressBalance(address: string): Promise<ElectrumBalance>;
   getAddressUtxos(address: string): Promise<ElectrumUtxo[]>;
   getAddressHistory(address: string): Promise<ElectrumHistoryEntry[]>;
@@ -167,9 +187,12 @@ export type TransparentScanProgressListener = (progress: TransparentScanProgress
 
 type ElectrumScanOperation = 'balance' | 'history' | 'utxos';
 type NetworkTaskRunner = <T>(task: () => Promise<T>) => Promise<T>;
+type ConfirmAddressEmpty = (address: string) => Promise<boolean>;
 type ScanControl = {
   failure: unknown;
   signal?: AbortSignal;
+  confirmAddressEmpty?: ConfirmAddressEmpty;
+  transactionReads: Map<string, Promise<string>>;
   fail(caught: unknown): void;
   check(): void;
 };
@@ -229,9 +252,21 @@ export class TransparentSnapshotIntegrityError extends Error {
   }
 }
 
-const createScanControl = (signal?: AbortSignal): ScanControl => ({
+export class TransparentBalanceMismatchError extends TransparentSnapshotIntegrityError {
+  constructor(address: string) {
+    super(`balance/listunspent mismatch for ${address}`);
+    this.name = 'TransparentBalanceMismatchError';
+  }
+}
+
+const createScanControl = (
+  signal?: AbortSignal,
+  confirmAddressEmpty?: ConfirmAddressEmpty,
+): ScanControl => ({
   failure: undefined,
   signal,
+  confirmAddressEmpty,
+  transactionReads: new Map(),
   fail(caught) {
     if (this.failure === undefined) this.failure = caught;
   },
@@ -282,14 +317,14 @@ const settleAll = async <T>(tasks: readonly Promise<T>[]): Promise<T[]> => {
   return settled.map((result) => (result as PromiseFulfilledResult<T>).value);
 };
 
-const waitBeforeElectrumRetry = (attempt: number, control: ScanControl) =>
+const waitForScanRetry = (delayMs: number, control: ScanControl) =>
   new Promise<void>((resolve, reject) => {
     const signal = control.signal;
     const finish = () => {
       if (signal) signal.removeEventListener('abort', abort);
       resolve();
     };
-    const timer = setTimeout(finish, ELECTRUM_READ_RETRY_DELAY_MS * attempt);
+    const timer = setTimeout(finish, delayMs);
     const abort = () => {
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', abort);
@@ -326,7 +361,7 @@ const readElectrumWithRetry = async <T>({
       }
       lastError = caught;
       if (attempt < ELECTRUM_READ_MAX_ATTEMPTS) {
-        await waitBeforeElectrumRetry(attempt, control);
+        await waitForScanRetry(ELECTRUM_READ_RETRY_DELAY_MS * attempt, control);
       }
     }
   }
@@ -502,7 +537,7 @@ const buildSnapshot = ({
 }: {
   sourceKind: WalletSourceKind;
   scanMode: TransparentWalletSnapshot['scanMode'];
-  addresses: ScannedAddress[];
+  addresses: readonly ScannedAddress[];
   gapLimit: number | null;
   coverage: ScanCoverage[];
 }): TransparentWalletSnapshot => {
@@ -602,7 +637,7 @@ export const rebuildTransparentWalletSnapshot = (
   buildSnapshot({
     sourceKind: snapshot.sourceKind,
     scanMode: snapshot.scanMode,
-    addresses: [...addresses],
+    addresses,
     gapLimit: snapshot.gapLimit,
     coverage: snapshot.coverage,
   });
@@ -659,6 +694,30 @@ const validateAddressUtxos = (address: string, utxos: ElectrumUtxo[]) => {
   }
 };
 
+const readScanTransaction = async (
+  txid: string,
+  electrum: ElectrumReader,
+  runNetworkTask: NetworkTaskRunner,
+  control: ScanControl,
+) => {
+  control.check();
+  if (!electrum.getTransactionHex) {
+    throw new Error('Transaction lookup unavailable for coinbase classification.');
+  }
+  const key = txid.toLowerCase();
+  let read = control.transactionReads.get(key);
+  if (!read) {
+    read = runNetworkTask(() => electrum.getTransactionHex!(key)).catch((error: unknown) => {
+      control.transactionReads.delete(key);
+      throw error;
+    });
+    control.transactionReads.set(key, read);
+  }
+  const transaction = await read;
+  control.check();
+  return transaction;
+};
+
 const hydrateLegacyUtxos = async (
   utxos: ElectrumUtxo[],
   electrum: ElectrumReader,
@@ -671,13 +730,19 @@ const hydrateLegacyUtxos = async (
     utxos,
     SCAN_COLLECTION_CONCURRENCY,
     async (utxo) => {
-      control.check();
-      const rawTx = await runNetworkTask(() => electrum.getTransactionHex!(utxo.txid));
-      control.check();
+      const rawTx = await readScanTransaction(utxo.txid, electrum, runNetworkTask, control);
       return { ...utxo, rawTx };
     },
   );
 };
+
+const emptyAddress = (derived: WalletAddress): ScannedAddress => ({
+  ...derived,
+  balance: { confirmedSats: 0, unconfirmedSats: 0, totalSats: 0 },
+  utxos: [],
+  history: [],
+  used: false,
+});
 
 const scanAddressUnchecked = async (
   derived: WalletAddress,
@@ -685,12 +750,9 @@ const scanAddressUnchecked = async (
   includeHistory: boolean,
   runNetworkTask: NetworkTaskRunner,
   control: ScanControl,
-  progress?: ScanProgressTracker,
   previousAddress?: ScannedAddress,
-  sequenceKey?: string,
-  branch?: HdBranch,
 ): Promise<ScannedAddress> => {
-  const [addressHistory, reportedBalance] = await Promise.all([
+  const [history, serverBalance] = await Promise.all([
     readElectrumWithRetry({
       address: derived.address,
       operation: 'history',
@@ -704,22 +766,10 @@ const scanAddressUnchecked = async (
       control,
     }),
   ] as const);
-  validateAddressHistory(derived.address, addressHistory);
-  validateBalanceForAddress(reportedBalance);
-  const history = addressHistory;
-  const serverBalance = reportedBalance;
+  validateAddressHistory(derived.address, history);
+  validateBalanceForAddress(serverBalance);
   const used = history.length > 0 || serverBalance.totalSats !== 0;
-
-  if (!used) {
-    progress?.complete(sequenceKey, branch);
-    return {
-      ...derived,
-      balance: { confirmedSats: 0, unconfirmedSats: 0, totalSats: 0 },
-      utxos: [],
-      history: [],
-      used: false,
-    };
-  }
+  if (!used) return emptyAddress(derived);
 
   const baseUtxos = await readElectrumWithRetry({
     address: derived.address,
@@ -738,11 +788,7 @@ const scanAddressUnchecked = async (
     async (txid) => {
       const cached = hydratedUtxos.find((utxo) => utxo.txid === txid)?.rawTx;
       if (cached) return cached;
-      if (!electrum.getTransactionHex) {
-        throw new Error('Transaction lookup unavailable for coinbase classification.');
-      }
-      control.check();
-      return runNetworkTask(() => electrum.getTransactionHex!(txid));
+      return readScanTransaction(txid, electrum, runNetworkTask, control);
     },
   );
   const confirmedSats = utxos
@@ -759,9 +805,7 @@ const scanAddressUnchecked = async (
     );
   const totalSats = safeAdd(confirmedSats, unconfirmedSats, 'address balance');
   if (serverBalance.totalSats !== totalSats) {
-    throw new TransparentSnapshotIntegrityError(
-      `balance/listunspent mismatch for ${derived.address}`,
-    );
+    throw new TransparentBalanceMismatchError(derived.address);
   }
   const balance: ElectrumBalance = { confirmedSats, unconfirmedSats, totalSats };
   const spendableUtxoTxids = new Set(
@@ -775,11 +819,10 @@ const scanAddressUnchecked = async (
     currentHistory,
     'authoritative',
   );
-  progress?.complete(sequenceKey, branch);
   return { ...derived, balance, utxos, history: retainedHistory, used };
 };
 
-const scanAddress = (
+const scanAddress = async (
   derived: WalletAddress,
   electrum: ElectrumReader,
   includeHistory: boolean,
@@ -792,23 +835,43 @@ const scanAddress = (
 ): Promise<ScannedAddress> => {
   try {
     control.check();
+    const confirmAddressEmpty = control.confirmAddressEmpty;
+    if (confirmAddressEmpty) {
+      // The grouped transport limits whole requests. A per-address limiter here
+      // would split a single discovery window into several partial groups.
+      const empty = await (electrum.groupedSubscriptions
+        ? confirmAddressEmpty(derived.address)
+        : runNetworkTask(() => confirmAddressEmpty(derived.address)));
+      control.check();
+      if (typeof empty !== 'boolean') {
+        throw new TransparentSnapshotIntegrityError('missing or invalid subscription result');
+      }
+      if (empty && !previousAddress?.used) {
+        progress?.complete(sequenceKey, branch);
+        return emptyAddress(derived);
+      }
+    }
+
+    for (let attempt = 0; ; attempt += 1) {
+      control.check();
+      try {
+        const scanned = await scanAddressUnchecked(
+          derived, electrum, includeHistory, runNetworkTask, control, previousAddress,
+        );
+        progress?.complete(sequenceKey, branch);
+        return scanned;
+      } catch (caught) {
+        const delay = BALANCE_RETRY_DELAYS_MS[attempt];
+        if (!(caught instanceof TransparentBalanceMismatchError) || delay === undefined) {
+          throw caught;
+        }
+        await waitForScanRetry(delay, control);
+      }
+    }
   } catch (caught) {
-    return Promise.reject(caught);
-  }
-  return scanAddressUnchecked(
-    derived,
-    electrum,
-    includeHistory,
-    runNetworkTask,
-    control,
-    progress,
-    previousAddress,
-    sequenceKey,
-    branch,
-  ).catch((caught) => {
     control.fail(caught);
     throw caught;
-  });
+  }
 };
 
 const trailingUnusedCount = (addresses: readonly ScannedAddress[]) => {
@@ -873,8 +936,9 @@ const scanHdBranch = async (
   highestIssuedIndex: number,
   progress?: ScanProgressTracker,
   previousSnapshot?: TransparentWalletSnapshot,
+  refreshAddresses?: ReadonlySet<string>,
+  reuseUnchanged = false,
 ): Promise<BranchScanResult> => {
-  const addresses: ScannedAddress[] = [];
   const allPreviousBranch =
     previousSnapshot?.addresses
       .filter(
@@ -899,32 +963,42 @@ const scanHdBranch = async (
     }
     previousByIndex.set(address.index, address);
   }
-  const previousGap: Array<ScannedAddress & HdWalletAddress> = [];
-  while (previousByIndex.has(previousGap.length)) {
-    previousGap.push(previousByIndex.get(previousGap.length)!);
+  let nextIndex = 0;
+  while (previousByIndex.has(nextIndex)) nextIndex += 1;
+  if (reuseUnchanged) {
+    // Keep an unrelated manual recovery from extending this branch on a
+    // notification for another account, even if its range adjoins the gap.
+    const coverage = previousSnapshot?.coverage.find(
+      (range): range is HdGapCoverage =>
+        range.mode === 'gap' && range.sequenceKey === template.sequenceKey && range.branch === branch,
+    );
+    if (
+      coverage &&
+      coverage.gapLimit === gapLimit &&
+      coverage.highestScannedIndex < nextIndex &&
+      coverage.highestScannedIndex >= highestIssuedIndex &&
+      !allPreviousBranch.some(({ address }) => refreshAddresses?.has(address))
+    ) {
+      return { addresses: allPreviousBranch, coverage };
+    }
   }
-  const previousRecovery = allPreviousBranch.filter(
-    (address) => address.index >= previousGap.length,
-  );
-  const recoveryToRefresh = previousRecovery.filter(
+  const toRefresh = allPreviousBranch.filter(
     (address) =>
-      address.used || address.utxos.length > 0 || address.balance.totalSats !== 0,
-  );
-  const recoveryRefreshSet = new Set(recoveryToRefresh.map((address) => address.path));
-  const retainedRecovery = previousRecovery.filter(
-    (address) => !recoveryRefreshSet.has(address.path),
+      refreshAddresses?.has(address.address) ||
+      (!reuseUnchanged && (
+        address.index < nextIndex ||
+        address.used ||
+        address.utxos.length > 0 ||
+        address.balance.totalSats !== 0
+      )),
   );
 
-  let nextIndex = previousGap.length;
-  if (previousGap.length > 0 || recoveryToRefresh.length > 0) {
-    progress?.reserve(
-      previousGap.length + recoveryToRefresh.length,
-      template.sequenceKey,
-      branch,
-    );
+  const refreshedByIndex = new Map<number, ScannedAddress>();
+  if (toRefresh.length > 0) {
+    progress?.reserve(toRefresh.length, template.sequenceKey, branch);
     const refreshed = await mapWithConcurrency(
-      [...previousGap, ...recoveryToRefresh],
-      SCAN_COLLECTION_CONCURRENCY,
+      toRefresh,
+      electrum.groupedSubscriptions ? DEFAULT_HD_GAP_LIMIT : SCAN_COLLECTION_CONCURRENCY,
       (address) =>
         scanAddress(
           address,
@@ -938,24 +1012,11 @@ const scanHdBranch = async (
           branch,
         ),
     );
-    const refreshedGap = refreshed.slice(0, previousGap.length);
-    const refreshedRecovery = refreshed.slice(previousGap.length);
-    addresses.push(...refreshedGap, ...retainedRecovery, ...refreshedRecovery);
-    if (
-      previousGap.length > 0 &&
-      trailingUnusedCount(refreshedGap) >= gapLimit &&
-      previousGap.length - 1 >= highestIssuedIndex
-    ) {
-      return {
-        addresses,
-        coverage: createGapCoverage(template, branch, refreshedGap, gapLimit),
-      };
-    }
+    refreshed.forEach((address, i) => refreshedByIndex.set(toRefresh[i]!.index, address));
   }
 
-  const gapAddresses = addresses.filter(
-    (address) =>
-      address.ownerKind === 'hd' && address.index < nextIndex,
+  const gapAddresses = allPreviousBranch.slice(0, nextIndex).map(
+    (address) => refreshedByIndex.get(address.index) ?? address,
   );
   let consecutiveUnused = trailingUnusedCount(gapAddresses);
   while (consecutiveUnused < gapLimit || nextIndex <= highestIssuedIndex) {
@@ -963,7 +1024,7 @@ const scanHdBranch = async (
     const remainingForGap = Math.max(0, gapLimit - consecutiveUnused);
     const remainingForIssued = Math.max(0, highestIssuedIndex - nextIndex + 1);
     const batchSize = Math.min(
-      SCAN_BATCH_SIZE,
+      DEFAULT_HD_GAP_LIMIT,
       Math.max(remainingForGap, remainingForIssued),
     );
     const lastBatchIndex = nextIndex + batchSize - 1;
@@ -981,21 +1042,31 @@ const scanHdBranch = async (
     );
     progress?.reserve(derivedBatch.length, template.sequenceKey, branch);
     const scannedBatch = await settleAll(
-      derivedBatch.map((derived) =>
-        scanAddress(
+      derivedBatch.map(async (derived) => {
+        const previous = previousByIndex.get(derived.index);
+        if (previous && previous.address !== derived.address) {
+          throw new TransparentSnapshotIntegrityError('recovered address does not match the derived path');
+        }
+        // Gap extension may reach a manually recovered address in this scan.
+        // Count it once and reuse any data already refreshed above.
+        const cached = refreshedByIndex.get(derived.index) ?? (reuseUnchanged ? previous : undefined);
+        if (cached) {
+          progress?.complete(template.sequenceKey, branch);
+          return cached;
+        }
+        return scanAddress(
           derived,
           electrum,
           includeHistory,
           runNetworkTask,
           control,
           progress,
-          undefined,
+          previous,
           template.sequenceKey,
           branch,
-        ),
-      ),
+        );
+      }),
     );
-    addresses.push(...scannedBatch);
     gapAddresses.push(...scannedBatch);
     const lastUsedOffset = scannedBatch.reduce(
       (last, address, offset) => (address.used ? offset : last),
@@ -1008,13 +1079,12 @@ const scanHdBranch = async (
     nextIndex += scannedBatch.length;
   }
 
-  const sorted = [...new Map(addresses.map((address) => [addressIdentity(address), address])).values()]
-    .sort((left, right) => {
-    if (left.ownerKind !== 'hd' || right.ownerKind !== 'hd') return 0;
-    return left.index - right.index;
-  });
+  const addresses = [...gapAddresses];
+  for (const address of allPreviousBranch) {
+    if (address.index >= nextIndex) addresses.push(refreshedByIndex.get(address.index) ?? address);
+  }
   return {
-    addresses: sorted,
+    addresses,
     coverage: createGapCoverage(template, branch, gapAddresses, gapLimit),
   };
 };
@@ -1028,7 +1098,10 @@ export const scanTransparentHdWallet = async ({
   includeHistory = true,
   previousSnapshot,
   issuedAddresses = [],
+  refreshAddresses,
+  reuseUnchanged = false,
   onProgress,
+  confirmAddressEmpty,
   signal,
   maxConcurrentNetworkRequests = SCAN_NETWORK_CONCURRENCY,
 }: {
@@ -1040,7 +1113,10 @@ export const scanTransparentHdWallet = async ({
   includeHistory?: boolean;
   previousSnapshot?: TransparentWalletSnapshot | null;
   issuedAddresses?: readonly HdScanRequirement[];
+  refreshAddresses?: ReadonlySet<string>;
+  reuseUnchanged?: boolean;
   onProgress?: TransparentScanProgressListener;
+  confirmAddressEmpty?: ConfirmAddressEmpty;
   signal?: AbortSignal;
   maxConcurrentNetworkRequests?: number;
 }): Promise<TransparentWalletSnapshot> => {
@@ -1057,7 +1133,7 @@ export const scanTransparentHdWallet = async ({
     );
   }
 
-  const control = createScanControl(signal);
+  const control = createScanControl(signal, confirmAddressEmpty);
   control.check();
   const networkLimiter = createConcurrencyLimiter(maxConcurrentNetworkRequests);
   const runNetworkTask: NetworkTaskRunner = (task) =>
@@ -1087,6 +1163,8 @@ export const scanTransparentHdWallet = async ({
         ) ?? -1,
         progress,
         previousSnapshot ?? undefined,
+        refreshAddresses,
+        reuseUnchanged,
       ).catch((caught) => {
         control.fail(caught);
         throw caught;
@@ -1114,6 +1192,7 @@ export const scanSingleKeyWallet = async ({
   includeHistory = true,
   previousSnapshot,
   onProgress,
+  confirmAddressEmpty,
   signal,
   maxConcurrentNetworkRequests = SCAN_NETWORK_CONCURRENCY,
 }: {
@@ -1122,6 +1201,7 @@ export const scanSingleKeyWallet = async ({
   includeHistory?: boolean;
   previousSnapshot?: TransparentWalletSnapshot | null;
   onProgress?: TransparentScanProgressListener;
+  confirmAddressEmpty?: ConfirmAddressEmpty;
   signal?: AbortSignal;
   maxConcurrentNetworkRequests?: number;
 }): Promise<TransparentWalletSnapshot> => {
@@ -1162,7 +1242,7 @@ export const scanSingleKeyWallet = async ({
   const previousByIdentity = new Map(
     previousSnapshot?.addresses.map((address) => [addressIdentity(address), address]) ?? [],
   );
-  const control = createScanControl(signal);
+  const control = createScanControl(signal, confirmAddressEmpty);
   control.check();
   const networkLimiter = createConcurrencyLimiter(maxConcurrentNetworkRequests);
   const runNetworkTask: NetworkTaskRunner = (task) =>
@@ -1209,6 +1289,7 @@ export const refreshTransparentWalletSnapshot = async ({
   addresses,
   electrum,
   includeHistory = true,
+  confirmAddressEmpty,
   signal,
   maxConcurrentNetworkRequests = SCAN_NETWORK_CONCURRENCY,
 }: {
@@ -1216,6 +1297,7 @@ export const refreshTransparentWalletSnapshot = async ({
   addresses: readonly string[];
   electrum: ElectrumReader;
   includeHistory?: boolean;
+  confirmAddressEmpty?: ConfirmAddressEmpty;
   signal?: AbortSignal;
   maxConcurrentNetworkRequests?: number;
 }): Promise<TransparentWalletSnapshot> => {
@@ -1233,7 +1315,7 @@ export const refreshTransparentWalletSnapshot = async ({
     }
   }
 
-  const control = createScanControl(signal);
+  const control = createScanControl(signal, confirmAddressEmpty);
   control.check();
   const networkLimiter = createConcurrencyLimiter(maxConcurrentNetworkRequests);
   const runNetworkTask: NetworkTaskRunner = (task) =>
@@ -1261,15 +1343,12 @@ export const refreshTransparentWalletSnapshot = async ({
   const refreshedByIdentity = new Map(
     refreshed.map((address) => [addressIdentity(address), address] as const),
   );
-  return buildSnapshot({
-    sourceKind: snapshot.sourceKind,
-    scanMode: snapshot.scanMode,
-    addresses: snapshot.addresses.map(
+  return rebuildTransparentWalletSnapshot(
+    snapshot,
+    snapshot.addresses.map(
       (address) => refreshedByIdentity.get(addressIdentity(address)) ?? address,
     ),
-    gapLimit: snapshot.gapLimit,
-    coverage: snapshot.coverage,
-  });
+  );
 };
 
 export type DeepRecoveryRange = Readonly<{
@@ -1281,6 +1360,7 @@ export type DeepRecoveryRange = Readonly<{
 }>;
 
 const RECOVERY_DERIVATION_BATCH_SIZE = 50;
+const GROUPED_RECOVERY_WINDOW = 2 * DEFAULT_HD_GAP_LIMIT;
 const MAX_EXPLICIT_RECOVERY_ADDRESSES_PER_RUN = 10_000;
 
 const mergeExplicitRangeCoverage = (
@@ -1331,6 +1411,7 @@ export const scanTransparentHdRecoveryRanges = async ({
   baseSnapshot,
   includeHistory = true,
   onProgress,
+  confirmAddressEmpty,
   signal,
   maxConcurrentNetworkRequests = SCAN_NETWORK_CONCURRENCY,
 }: {
@@ -1342,6 +1423,7 @@ export const scanTransparentHdRecoveryRanges = async ({
   baseSnapshot?: TransparentWalletSnapshot | null;
   includeHistory?: boolean;
   onProgress?: TransparentScanProgressListener;
+  confirmAddressEmpty?: ConfirmAddressEmpty;
   signal?: AbortSignal;
   maxConcurrentNetworkRequests?: number;
 }): Promise<TransparentWalletSnapshot> => {
@@ -1380,7 +1462,7 @@ export const scanTransparentHdRecoveryRanges = async ({
     }
   }
 
-  const control = createScanControl(signal);
+  const control = createScanControl(signal, confirmAddressEmpty);
   control.check();
   const networkLimiter = createConcurrencyLimiter(maxConcurrentNetworkRequests);
   const runNetworkTask: NetworkTaskRunner = (task) =>
@@ -1389,22 +1471,24 @@ export const scanTransparentHdRecoveryRanges = async ({
       return task();
     });
   const progress = createScanProgressTracker(onProgress);
-  const existingByIdentity = new Map(
+  const mergedByIdentity = new Map(
     baseSnapshot?.addresses.map((address) => [addressIdentity(address), address]) ?? [],
   );
-  const recovered: ScannedAddress[] = [];
   const explicitCoverage: ExplicitRangeCoverage[] = [];
+  const batchSize = electrum.groupedSubscriptions
+    ? GROUPED_RECOVERY_WINDOW
+    : RECOVERY_DERIVATION_BATCH_SIZE;
 
   for (const { range, template } of normalizedRanges) {
     for (
       let batchStart = range.fromIndex;
       batchStart <= range.toIndex;
-      batchStart += RECOVERY_DERIVATION_BATCH_SIZE
+      batchStart += batchSize
     ) {
       control.check();
       const batchEnd = Math.min(
         range.toIndex,
-        batchStart + RECOVERY_DERIVATION_BATCH_SIZE - 1,
+        batchStart + batchSize - 1,
       );
       const indices = Array.from(
         { length: batchEnd - batchStart + 1 },
@@ -1421,7 +1505,7 @@ export const scanTransparentHdRecoveryRanges = async ({
       progress?.reserve(derived.length, template.sequenceKey, range.branch);
       const scanned = await mapWithConcurrency(
         derived,
-        SCAN_COLLECTION_CONCURRENCY,
+        electrum.groupedSubscriptions ? GROUPED_RECOVERY_WINDOW : SCAN_COLLECTION_CONCURRENCY,
         (address) =>
           scanAddress(
             address,
@@ -1430,12 +1514,12 @@ export const scanTransparentHdRecoveryRanges = async ({
             runNetworkTask,
             control,
             progress,
-            existingByIdentity.get(addressIdentity(address)),
+            mergedByIdentity.get(addressIdentity(address)),
             template.sequenceKey,
             range.branch,
           ),
       );
-      recovered.push(...scanned);
+      for (const address of scanned) mergedByIdentity.set(addressIdentity(address), address);
     }
     explicitCoverage.push({
       mode: 'explicit-range',
@@ -1450,14 +1534,7 @@ export const scanTransparentHdRecoveryRanges = async ({
   }
 
   control.check();
-  const mergedByIdentity = new Map(
-    baseSnapshot?.addresses.map((address) => [addressIdentity(address), address]) ?? [],
-  );
-  for (const address of recovered) mergedByIdentity.set(addressIdentity(address), address);
-  progress?.finish(recovered.length);
-  const baseHasGapCoverage = baseSnapshot?.coverage.some(
-    (coverage) => coverage.mode === 'gap',
-  ) ?? false;
+  progress?.finish(requestedAddressCount);
   const gapCoverage =
     baseSnapshot?.coverage.filter((coverage) => coverage.mode === 'gap') ?? [];
   const mergedExplicitCoverage = mergeExplicitRangeCoverage([
@@ -1469,7 +1546,7 @@ export const scanTransparentHdRecoveryRanges = async ({
   ]);
   return buildSnapshot({
     sourceKind,
-    scanMode: baseHasGapCoverage ? 'gap-with-recovery' : 'explicit-range',
+    scanMode: gapCoverage.length > 0 ? 'gap-with-recovery' : 'explicit-range',
     addresses: [...mergedByIdentity.values()],
     gapLimit: baseSnapshot?.gapLimit ?? null,
     coverage: [...gapCoverage, ...mergedExplicitCoverage],
